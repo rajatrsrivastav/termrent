@@ -12,12 +12,16 @@
  */
 
 import os from 'node:os';
+import { once } from 'node:events';
+import { NearbyRooms } from '../lib/discovery.js';
 import { parseArgs } from 'node:util';
 import qrcode from 'qrcode-terminal';
 import { Bonjour } from 'bonjour-service';
 
 import { generateKey, keyToBase64Url, generateRoomId } from '../lib/crypto-utils.js';
 import { createServer } from '../lib/server.js';
+import { TerminalClient, parseShareUrl } from '../lib/terminal-client.js';
+import { supportsTerminal, startTerminalUI } from '../lib/terminal-ui.js';
 
 /* ── CLI arg parsing ────────────────────────────────────────────────────────── */
 
@@ -27,6 +31,9 @@ const { values: args } = parseArgs({
     port:  { type: 'string',  short: 'p', default: '0' },
     host:  { type: 'string',  short: 'h', default: '0.0.0.0' },
     'no-qr': { type: 'boolean', default: false },
+    join: { type: 'string', short: 'j' },
+    web: { type: 'boolean', default: false },
+    'output-dir': { type: 'string', default: process.cwd() },
     help:  { type: 'boolean',  default: false },
   },
   strict: true,
@@ -44,6 +51,9 @@ if (args.help) {
     -r, --room <id>     Room ID (default: random 6-char)
     -p, --port <num>    Port to listen on (default: random)
     -h, --host <addr>   Bind address (default: 0.0.0.0)
+    -j, --join <url>    Join a shared room from the terminal (quote the URL)
+        --output-dir <path>  Directory for received files (default: cwd)
+        --web           Web-only relay mode; no terminal transfer session
         --no-qr         Suppress QR code output
         --help          Show this help
   `);
@@ -93,7 +103,10 @@ const c = {
 /* ── Boot ───────────────────────────────────────────────────────────────────── */
 
 try {
-  const { close, address } = await createServer({
+  const interactive = !args.web && supportsTerminal();
+  if (args.join && !interactive) throw new Error('--join requires an interactive terminal (stdin/stdout TTY)');
+  const joined = args.join ? parseShareUrl(args.join) : null;
+  const { close, address } = joined ? { close: async () => {}, address: { port: 0 } } : await createServer({
     port,
     host: args.host,
   });
@@ -101,7 +114,7 @@ try {
   const advertisedHost = ['0.0.0.0', '::'].includes(args.host) ? getLocalIP() : args.host;
   const localIP = advertisedHost.includes(':') ? `[${advertisedHost}]` : advertisedHost;
   const actualPort = address.port;
-  const shareUrl   = `http://${localIP}:${actualPort}/r/${roomId}#key=${keyB64}`;
+  const shareUrl   = args.join || `http://${localIP}:${actualPort}/r/${roomId}#key=${keyB64}`;
 
   // ── Pretty terminal UI ─────────────────────────────────────────────────
 
@@ -111,9 +124,9 @@ try {
   console.log(`  ${c.cyan}${c.bold}⚡ termrent${c.reset}  ${c.dim}encrypted file exchange${c.reset}`);
   console.log(`  ${c.dim}${line}${c.reset}`);
   console.log();
-  console.log(`  ${c.dim}Room    ${c.reset} ${c.bold}${c.white}${roomId}${c.reset}`);
-  console.log(`  ${c.dim}Server  ${c.reset} ${c.green}http://${localIP}:${actualPort}${c.reset}`);
-  console.log(`  ${c.dim}Peers   ${c.reset} Waiting for connections…`);
+  console.log(`  ${c.dim}Room    ${c.reset} ${c.bold}${c.white}${joined?.room || roomId}${c.reset}`);
+  console.log(`  ${c.dim}Server  ${c.reset} ${c.green}${new URL(shareUrl).origin}${c.reset}`);
+  console.log(`  ${c.dim}Sessions${c.reset} Terminal sessions and browser tabs can share this room.`);
   console.log();
   console.log(`  ${c.yellow}${c.bold}Share this link${c.reset} ${c.dim}(key is in the fragment — never sent to server)${c.reset}`);
   console.log();
@@ -140,8 +153,8 @@ try {
 
   let bonjourInstance;
   try {
-    bonjourInstance = new Bonjour({}, (err) => console.error(`mDNS unavailable: ${err.message}`));
-    bonjourInstance.publish({
+    if (!joined) bonjourInstance = new Bonjour({}, (err) => console.error(`mDNS unavailable: ${err.message}`));
+    bonjourInstance?.publish({
       name: `termrent-${roomId}`,
       type: 'http',
       port: actualPort,
@@ -154,18 +167,50 @@ try {
   // ── Graceful shutdown ──────────────────────────────────────────────────
 
   let stopping = false;
+  let restoreTerminal = () => {};
+  let client;
+  let discovery;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
+    restoreTerminal();
+    discovery?.close();
     console.log(`\n  ${c.dim}Shutting down…${c.reset}\n`);
     if (bonjourInstance) bonjourInstance.destroy();
-    close().then(() => process.exit(0), () => process.exit(1));
+    Promise.resolve(client?.close()).then(close).then(() => process.exit(process.exitCode || 0), () => process.exit(1));
     // Force exit after 3s if connections linger
-    setTimeout(() => process.exit(0), 3000).unref();
+    setTimeout(() => process.exit(process.exitCode || 0), 3000).unref();
   };
 
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  process.on('SIGHUP', shutdown);
+  process.on('exit', () => restoreTerminal());
+  if (interactive) {
+    const connection = joined || parseShareUrl(shareUrl);
+    if (!joined) connection.url = `ws://127.0.0.1:${actualPort}/ws/${roomId}`;
+    // Use the bound address when loopback is not part of the listening interface.
+    if (!joined && !['0.0.0.0', '::'].includes(args.host)) connection.url = `ws://${localIP}:${actualPort}/ws/${roomId}`;
+    client = new TerminalClient({ ...connection, directory: args['output-dir'] });
+    discovery = new NearbyRooms();
+    const joinRoom = async url => {
+      const connection = parseShareUrl(url);
+      const next = new TerminalClient({ ...connection, directory: args['output-dir'] });
+      try {
+        await once(next.ws, 'open');
+        if (stopping) throw new Error('Shutting down');
+        await client.close();
+        client = next;
+        return next;
+      } catch (err) { await next.close(); throw err; }
+    };
+    restoreTerminal = startTerminalUI(client, { shutdown, discovery, join: joinRoom, shareUrl });
+    discovery.start();
+    process.on('uncaughtException', err => { console.error(err.message); process.exitCode = 1; restoreTerminal(); shutdown(); });
+    process.on('unhandledRejection', err => { console.error(String(err)); restoreTerminal(); shutdown(); });
+  } else {
+    console.log('  Web relay mode (non-interactive terminal or --web). Open the shared link. Ctrl+C to stop.');
+  }
 } catch (err) {
   console.error(`\n  ${c.bold}Error:${c.reset} ${err.message}\n`);
   process.exit(1);

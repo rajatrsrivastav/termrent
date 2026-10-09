@@ -1,3 +1,61 @@
+## Native terminal transfers
+
+On desktops and laptops, `termrent` automatically starts an interactive Node.js
+raw-mode interface when stdin and stdout are TTYs and TERM is not `dumb`.
+No browser is needed. Start a room with `termrent`, then on another computer run:
+
+```sh
+termrent --join 'http://HOST:PORT/r/ROOM#key=SHARED_KEY'
+```
+
+Use the exact shared link, including its encryption key. Quote the URL in your
+shell. Press **f** to browse files with arrow keys; **Enter** opens a directory or sends
+the selected file. Press **s** to enter a file path, **Enter** to send, **Esc** to cancel,
+**Backspace** or **Ctrl+U** to edit, **p** for device count, and **?** for help.
+Press **q**, **Ctrl+C**, or **Ctrl+D** to quit. SIGINT, SIGTERM, and SIGHUP also
+shut down cleanly and restore terminal input mode.
+
+Press **d** to discover nearby termrent rooms over mDNS, **r** to refresh the
+list, and **Enter** to select a room. Paste its key from the shared link to pair;
+keys are never broadcast through discovery. Press **j** to join using a full
+shared link instead, and **l** to display your current room link for pairing.
+Discovery works on networks that allow multicast; shared links still work when
+mDNS is unavailable. Joining changes the terminal session's room; a locally
+hosted relay remains running for its existing browser peers until you quit.
+
+The desktop UI displays send and receive progress bars, byte counts, device
+presence, and recent status messages. It uses the terminal's alternate screen,
+redraws on resize, and restores the prior screen, cursor, and raw input mode on exit.
+
+Incoming files save automatically to the current directory; use
+`--output-dir /path/to/downloads` to choose another location. Only complete,
+authenticated files are saved, with private permissions and numbered suffixes
+when a filename already exists. Files are limited to 64 MiB each, with up to four
+incoming transfers. Join only rooms whose participants you trust: received files
+are saved automatically, but never executed. “Sent to relay” is not a delivery
+acknowledgment. Interrupted transfers must be resent; disconnected native clients
+can restart or rejoin using the same link.
+
+The shared link works in browsers on desktops, laptops, tablets, and phones.
+Users can choose the terminal UI, the web UI, or both. QR-code pairing remains
+available for mobile devices.
+Terminal and browser peers share the same AES-256-GCM encrypted WebSocket
+protocol; the key never enters the relay URL or relay messages. Existing room
+limits, expiry, and mobile pairing continue to work.
+
+The count represents devices, including your device. The local terminal and
+browser count as one device; both can send and receive files. Devices are grouped
+by the network address observed by the relay, with local interfaces and loopback
+grouped together. Devices sharing an address behind NAT or a proxy may also count
+as one. The connection count remains in the protocol for older clients and
+transfer readiness; same-device transfers are still allowed. Opening the link
+locally is optional.
+
+`--web` explicitly selects the legacy web relay workflow. Non-interactive sessions
+(pipes, redirected output, or terminals without raw mode) also keep that workflow;
+`--join` requires an interactive terminal. Existing browser links remain supported
+for backward compatibility. Existing flags are unchanged.
+
 # ⚡ termrent
 
 > **Bidirectional, cross-device, zero-config encrypted file exchange CLI.**
@@ -45,9 +103,9 @@ npm start
 termrent --room myfiles --port 8080
 ```
 
-1. Open the printed link on **both** devices, or simply scan the QR code using your mobile device.
-2. Keep both browser tabs open.
-3. Select or drop files to transfer. Every connected device in the room with the same key receives the file.
+1. Start `termrent` on one computer. Use its terminal controls or open its printed link in a browser.
+2. On another computer, use `termrent --join '<shared-link>'` or open the link in a browser. On a phone, scan the QR code.
+3. Keep the chosen terminal sessions or browser tabs open. Send with **s** in the terminal, or select/drop files in the browser. Every other connected session with the same key receives the file.
 
 > **Note**: Files are assembled in memory and limited to **64 MiB each**. Transfers do not resume; resend after interruptions. "Sent to relay" means the sender queued the encrypted data, not that every receiver saved it.
 

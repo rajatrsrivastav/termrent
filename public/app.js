@@ -359,7 +359,8 @@
           if (msg.count < peerCount) clearIncoming('Peer disconnected; please resend.');
           peerCount = msg.count;
           $peerCount.style.display = '';
-          $peerCount.textContent = msg.count + (msg.count === 1 ? ' peer' : ' peers');
+          const devices = msg.deviceCount ?? msg.count;
+          $peerCount.textContent = devices + (devices === 1 ? ' device' : ' devices');
         } else if (msg.type === 'room_expired') showError('Room expired due to inactivity.');
       }).catch((err) => {
         clearIncoming('Invalid or incomplete transfer; please resend.');
@@ -461,7 +462,7 @@
     try {
       const connection = ws;
       if (!connection || connection.readyState !== WebSocket.OPEN || peerCount < 2) {
-        throw new Error('Connect another device with the same link before sending.');
+        throw new Error('Connect another terminal session or browser tab with the same link before sending.');
       }
       if (file.size > MAX_FILE_SIZE) throw new Error('Files are limited to 64 MiB each.');
       if (!cryptoKey && !rawKey) throw new Error('Encryption key not loaded.');

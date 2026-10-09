@@ -1,0 +1,57 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { discoveredRoom, NearbyRooms } from '../lib/discovery.js';
+import { startTerminalUI } from '../lib/terminal-ui.js';
+
+const service = { fqdn: 'test._http._tcp.local', name: 'termrent-test', port: 3000, addresses: ['192.168.1.5'], txt: { app: 'termrent', room: 'test' } };
+test('discovery validates endpoints, updates room list and releases mDNS resources', () => {
+  assert.equal(discoveredRoom(service).url, 'http://192.168.1.5:3000/r/test');
+  assert.equal(discoveredRoom({ ...service, txt: { app: 'other', room: 'test' } }), null);
+  assert.equal(discoveredRoom({ ...service, addresses: ['attacker/path'] }), null);
+  assert.equal(discoveredRoom({ ...service, port: 0 }), null);
+  const browser = new EventEmitter();
+  let stopped = false, destroyed = false, refreshed = false;
+  browser.stop = () => { stopped = true; }; browser.update = () => { refreshed = true; };
+  const discovery = new NearbyRooms({ factory: () => ({ find: () => browser, destroy: () => { destroyed = true; } }) });
+  discovery.start(); browser.emit('up', service); browser.emit('up', service);
+  assert.equal(discovery.list.length, 1);
+  assert.ok(!JSON.stringify(discovery.list).includes('#key'));
+  discovery.refresh(); assert.equal(refreshed, true);
+  browser.emit('down', service); assert.equal(discovery.list.length, 0);
+  discovery.close(); assert.equal(stopped && destroyed, true);
+});
+
+test('desktop picker sends selected files and discovered rooms require a key', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'termrent-picker-'));
+  t.after(() => rm(directory, { recursive: true }));
+  await writeFile(path.join(directory, 'file.txt'), 'file');
+  const input = new EventEmitter(); input.isRaw = false; input.isPaused = () => true;
+  input.setRawMode = value => { input.isRaw = value; }; input.resume = () => {}; input.pause = () => {};
+  let screen = '';
+  const output = new EventEmitter(); output.write = value => { screen = value; }; output.columns = 100; output.rows = 24;
+  const client = new EventEmitter(); client.directory = directory; client.devices = 1;
+  let sent, joined;
+  client.sendFile = async filename => { sent = filename; };
+  const discovery = new NearbyRooms(); discovery.update(service);
+  const dispose = startTerminalUI(client, { input, output, discovery, cwd: directory, shutdown() {}, join: async url => { joined = url; return client; } });
+  t.after(dispose);
+  const press = name => input.emit('keypress', name, { name });
+  press('f');
+  for (let n = 0; n < 100 && !screen.includes('file.txt'); n++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(screen, /file.txt/);
+  press('down'); press('return');
+  assert.equal(sent, path.join(directory, 'file.txt'));
+  press('d'); assert.match(screen, /Nearby rooms/); press('return');
+  assert.equal(joined, undefined);
+  assert.match(screen, /Key from its shared link/);
+  input.emit('keypress', 'secret', {}); press('return');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(joined, 'http://192.168.1.5:3000/r/test#key=secret');
+  client.emit('progress', { id: 'file', direction: 'send', name: 'file.txt', bytes: 50, total: 100 });
+  assert.match(screen, /50%/);
+  dispose(); assert.equal(input.isRaw, false); assert.equal(output.listenerCount('resize'), 0);
+});
