@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once, EventEmitter } from 'node:events';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../lib/server.js';
 import { generateKey, keyToBase64Url, encryptChunk } from '../lib/crypto-utils.js';
 import { TerminalClient, parseShareUrl } from '../lib/terminal-client.js';
 import { supportsTerminal, startTerminalUI } from '../lib/terminal-ui.js';
+import { terminal, until } from './ui-helpers.js';
 
 test('native clients transfer multi-chunk and empty files without overwriting existing files', { timeout: 10000 }, async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'termrent-'));
@@ -46,13 +47,13 @@ test('shared URL validation keeps keys out of WebSocket URLs', () => {
   for (const url of ['file:///r/room', 'http://example.test/r/room', 'http://example.test/r/../bad#key=x']) assert.throws(() => parseShareUrl(url));
 });
 
-test('raw keyboard controls and disposal restore terminal state', async () => {
-  const input = new EventEmitter();
-  input.isTTY = true; input.isRaw = false;
-  input.isPaused = () => true;
-  input.setRawMode = value => { input.isRaw = value; };
-  input.resume = () => {}; input.pause = () => { input.paused = true; };
-  const output = { isTTY: true, write() {} };
+test('raw keyboard controls and disposal restore terminal state', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'termrent-keyboard-'));
+  const filename = path.join(directory, 'example');
+  await writeFile(filename, 'example');
+  t.after(() => rm(directory, { recursive: true }));
+  const ui = terminal();
+  const { input, output } = ui;
   assert.equal(supportsTerminal({ isTTY: false }, output), false);
   const client = new EventEmitter(); client.directory = '/tmp'; client.peers = 2;
   let sent, stopped = false;
@@ -60,9 +61,14 @@ test('raw keyboard controls and disposal restore terminal state', async () => {
   const dispose = startTerminalUI(client, { input, output, shutdown: () => { stopped = true; } });
   assert.equal(input.isRaw, true);
   input.emit('keypress', 's', { name: 's' });
-  input.emit('keypress', '/tmp/example', {});
+  input.emit('keypress', filename, {});
   input.emit('keypress', '\r', { name: 'return' });
-  assert.equal(sent, '/tmp/example');
+  await until(() => ui.screen().includes('Review file'));
+  assert.equal(sent, undefined);
+  input.emit('keypress', '\r', { name: 'return' });
+  input.emit('keypress', '\r', { name: 'return' });
+  input.emit('keypress', '\r', { name: 'return' });
+  assert.equal(sent, filename);
   input.emit('keypress', '', { ctrl: true, name: 'c' });
   assert.equal(stopped, true);
   dispose(); dispose();
@@ -85,4 +91,36 @@ test('room presence counts devices separately from compatible session counts', a
   assert.deepEqual(messages.at(-1), { type: 'peer_count', count: 3, deviceCount: 2 });
   rooms.leave('room', browser);
   assert.deepEqual(messages.at(-1), { type: 'peer_count', count: 2, deviceCount: 2 });
+});
+
+test('guided UI sends through the live client and receives into the chosen folder', { timeout: 10000 }, async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'termrent-guided-'));
+  const receiver = path.join(directory, 'downloads');
+  await mkdir(receiver);
+  const server = await createServer({ host: '127.0.0.1' });
+  const key = generateKey();
+  const url = `ws://127.0.0.1:${server.address.port}/ws/guided`;
+  const a = new TerminalClient({ url, key, directory });
+  const b = new TerminalClient({ url, key, directory });
+  const ui = terminal();
+  const dispose = startTerminalUI(a, { ...ui, cwd: directory, shutdown() {} });
+  t.after(async () => { dispose(); await a.close(); await b.close(); await server.close(); await rm(directory, { recursive: true }); });
+  await until(() => a.peers === 2);
+  const payload = Buffer.alloc(600000, 73);
+  const source = path.join(directory, 'source.bin');
+  await writeFile(source, payload);
+  ui.press('return'); ui.press('2'); ui.type(source); ui.press('return');
+  await until(() => ui.screen().includes('Review file'));
+  const savedByB = once(b, 'saved');
+  ui.press('return'); ui.press('return'); ui.press('return');
+  assert.deepEqual(await readFile((await savedByB)[0]), payload);
+  await until(() => ui.screen().includes('File sent to relay'));
+  ui.press('return'); ui.press('2'); ui.press('3'); ui.type(receiver); ui.press('return');
+  await until(() => ui.screen().includes('Ready to receive'));
+  const savedByA = once(a, 'saved');
+  await b.sendFile(source);
+  const [target] = await savedByA;
+  assert.equal(path.dirname(target), receiver);
+  assert.deepEqual(await readFile(target), payload);
+  await until(() => ui.screen().includes('Saved:'));
 });

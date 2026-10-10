@@ -8,24 +8,46 @@ No browser is needed. Start a room with `termrent`, then on another computer run
 termrent --join 'http://HOST:PORT/r/ROOM#key=SHARED_KEY'
 ```
 
-Use the exact shared link, including its encryption key. Quote the URL in your
-shell. Press **f** to browse files with arrow keys; **Enter** opens a directory or sends
-the selected file. Press **s** to enter a file path, **Enter** to send, **Esc** to cancel,
-**Backspace** or **Ctrl+U** to edit, **p** for device count, and **?** for help.
-Press **q**, **Ctrl+C**, or **Ctrl+D** to quit. SIGINT, SIGTERM, and SIGHUP also
-shut down cleanly and restore terminal input mode.
+Use the exact shared link, including its encryption key, and quote it in your
+shell. The welcome screen offers **Send files**, **Receive files**, **Connect a
+phone**, **Nearby devices**, and **Settings**. Use **Up/Down** and **Enter**, or
+press the option's number. **Esc** goes back, **?** opens help, and **q** quits.
+**Ctrl+C** or **Ctrl+D** quits from any screen. Terminal state is restored on exit.
 
-Press **d** to discover nearby termrent rooms over mDNS, **r** to refresh the
-list, and **Enter** to select a room. Paste its key from the shared link to pair;
-keys are never broadcast through discovery. Press **j** to join using a full
-shared link instead, and **l** to display your current room link for pairing.
-Discovery works on networks that allow multicast; shared links still work when
-mDNS is unavailable. Joining changes the terminal session's room; a locally
+**Send files** guides you through browsing or entering a path, reviewing the
+filename and size, choosing a room, and confirming the transfer. Nothing is sent
+until the final confirmation. Transfers go to **all other connected sessions in
+the room**; individual device targeting is not part of the existing protocol.
+If no other session is connected, choose a phone QR, a nearby room, or a shared
+link, then return to review your file. Progress shows bytes and average speed
+when available. “Sent to relay” means the file was uploaded; check the receiving
+device to confirm it saved.
+
+**Receive files** and **Settings** let you use the current receive folder, browse
+folders, or enter an existing writable folder path. Folder changes apply to this
+session, remain in effect when joining another room, and wait for active incoming
+files to finish. Keep termrent open; complete incoming files save automatically.
+
+**Connect a phone** displays the current room's QR code and connection status.
+Connect both devices to the same Wi-Fi, scan with your camera, and open the link.
+Keep that page open to send or receive. If the complete QR does not fit, resize
+the terminal to the dimensions shown or open the shared link. Press **v** to
+switch between QR and shared-link views. `--no-qr` uses the
+shared link only. Treat that link as private: it contains the encryption key.
+
+**Nearby devices** finds shared rooms over mDNS. Select a room and paste the key
+from its owner's shared link; keys are never advertised through discovery. Press
+**r** to refresh or **j** to use a full shared link. Discovery works on networks
+that allow multicast. Joining changes the terminal session's room; a locally
 hosted relay remains running for its existing browser peers until you quit.
 
-The desktop UI displays send and receive progress bars, byte counts, device
-presence, and recent status messages. It uses the terminal's alternate screen,
-redraws on resize, and restores the prior screen, cursor, and raw input mode on exit.
+Existing shortcuts remain available from the welcome screen: **f** browses files,
+**s** enters a file path, **d** finds nearby rooms, **j** joins a shared link,
+**l** connects a phone, and **p** shows connection details. Text fields support
+**Backspace** and **Ctrl+U**. The interface updates changed rows in place, uses
+plain text when color is unavailable or `NO_COLOR` is set, and keeps a help/quit
+footer visible. Non-interactive terminals, `TERM=dumb`, and `--web` retain the
+web relay workflow.
 
 Incoming files save automatically to the current directory; use
 `--output-dir /path/to/downloads` to choose another location. Only complete,

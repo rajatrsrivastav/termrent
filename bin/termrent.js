@@ -99,6 +99,9 @@ const c = {
   bgGray:  '\x1b[48;5;236m',
   underline: '\x1b[4m',
 };
+if ('NO_COLOR' in process.env || process.env.TERM === 'dumb') {
+  for (const name of Object.keys(c)) c[name] = '';
+}
 
 /* ── Boot ───────────────────────────────────────────────────────────────────── */
 
@@ -118,42 +121,49 @@ try {
 
   // ── Pretty terminal UI ─────────────────────────────────────────────────
 
-  const line = '─'.repeat(60);
+  if (!interactive) {
+    const line = '─'.repeat(60);
 
-  console.log();
-  console.log(`  ${c.cyan}${c.bold}⚡ termrent${c.reset}  ${c.dim}encrypted file exchange${c.reset}`);
-  console.log(`  ${c.dim}${line}${c.reset}`);
-  console.log();
-  console.log(`  ${c.dim}Room    ${c.reset} ${c.bold}${c.white}${joined?.room || roomId}${c.reset}`);
-  console.log(`  ${c.dim}Server  ${c.reset} ${c.green}${new URL(shareUrl).origin}${c.reset}`);
-  console.log(`  ${c.dim}Sessions${c.reset} Terminal sessions and browser tabs can share this room.`);
-  console.log();
-  console.log(`  ${c.yellow}${c.bold}Share this link${c.reset} ${c.dim}(key is in the fragment — never sent to server)${c.reset}`);
-  console.log();
-  console.log(`  ${c.underline}${c.cyan}${shareUrl}${c.reset}`);
-  console.log();
+    console.log();
+    console.log(`  ${c.cyan}${c.bold}⚡ termrent${c.reset}  ${c.dim}encrypted file exchange${c.reset}`);
+    console.log(`  ${c.dim}${line}${c.reset}`);
+    console.log();
+    console.log(`  ${c.dim}Room    ${c.reset} ${c.bold}${c.white}${joined?.room || roomId}${c.reset}`);
+    console.log(`  ${c.dim}Server  ${c.reset} ${c.green}${new URL(shareUrl).origin}${c.reset}`);
+    console.log(`  ${c.dim}Sessions${c.reset} Terminal sessions and browser tabs can share this room.`);
+    console.log();
+    console.log(`  ${c.yellow}${c.bold}Share this link${c.reset} ${c.dim}(key is in the fragment — never sent to server)${c.reset}`);
+    console.log();
+    console.log(`  ${c.underline}${c.cyan}${shareUrl}${c.reset}`);
+    console.log();
 
-  // ── QR Code ──────────────────────────────────────────────────────────────
+    // ── QR Code ──────────────────────────────────────────────────────────────
 
-  if (!args['no-qr']) {
-    qrcode.generate(shareUrl, { small: true }, (qr) => {
-      const indented = qr
-        .split('\n')
-        .map((l) => `    ${l}`)
-        .join('\n');
-      console.log(indented);
-      console.log();
-      console.log(`  ${c.dim}Scan the QR code or open the link on any device on this network.${c.reset}`);
-      console.log(`  ${c.dim}Press Ctrl+C to stop.${c.reset}`);
-      console.log();
-    });
+    if (!args['no-qr']) {
+      qrcode.generate(shareUrl, { small: true }, (qr) => {
+        const indented = qr
+          .split('\n')
+          .map((l) => `    ${l}`)
+          .join('\n');
+        console.log(indented);
+        console.log();
+        console.log(`  ${c.dim}Scan the QR code or open the link on any device on this network.${c.reset}`);
+        console.log(`  ${c.dim}Press Ctrl+C to stop.${c.reset}`);
+        console.log();
+      });
+    }
   }
 
   // ── mDNS advertisement ──────────────────────────────────────────────────
 
   let bonjourInstance;
+  let client;
   try {
-    if (!joined) bonjourInstance = new Bonjour({}, (err) => console.error(`mDNS unavailable: ${err.message}`));
+    if (!joined) bonjourInstance = new Bonjour({}, err => {
+      const message = `Discovery unavailable: ${err.message}. Use a shared link instead.`;
+      if (interactive) client?.emit('status', message);
+      else console.error(`mDNS unavailable: ${err.message}`);
+    });
     bonjourInstance?.publish({
       name: `termrent-${roomId}`,
       type: 'http',
@@ -168,7 +178,6 @@ try {
 
   let stopping = false;
   let restoreTerminal = () => {};
-  let client;
   let discovery;
   const shutdown = () => {
     if (stopping) return;
@@ -195,7 +204,7 @@ try {
     discovery = new NearbyRooms();
     const joinRoom = async url => {
       const connection = parseShareUrl(url);
-      const next = new TerminalClient({ ...connection, directory: args['output-dir'] });
+      const next = new TerminalClient({ ...connection, directory: client.directory });
       try {
         await once(next.ws, 'open');
         if (stopping) throw new Error('Shutting down');
@@ -204,7 +213,7 @@ try {
         return next;
       } catch (err) { await next.close(); throw err; }
     };
-    restoreTerminal = startTerminalUI(client, { shutdown, discovery, join: joinRoom, shareUrl });
+    restoreTerminal = startTerminalUI(client, { shutdown, discovery, join: joinRoom, shareUrl, noQr: args['no-qr'] });
     discovery.start();
     process.on('uncaughtException', err => { console.error(err.message); process.exitCode = 1; restoreTerminal(); shutdown(); });
     process.on('unhandledRejection', err => { console.error(String(err)); restoreTerminal(); shutdown(); });
