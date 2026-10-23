@@ -121,6 +121,27 @@ test('cancelled selection and invalid paths never send, and transfer failures re
   assert.equal(calls, 1);
 });
 
+test('phone pairing fits a complete QR and footer into a 22-row terminal', t => {
+  const shareUrl = `http://10.0.0.123:54321/r/mobile#key=${'A'.repeat(43)}`;
+  let symbol;
+  qrcode.generate(shareUrl, { small: true }, qr => { symbol = qr.trimEnd(); });
+  const preview = t.mock.fn();
+  const ui = start(t, { shareUrl, qrPreview: { open: preview } }, { columns: 80, rows: 22 });
+  ui.press('3');
+  assert.ok(ui.screen().includes(symbol));
+  assert.equal(preview.mock.callCount(), 0);
+  assert.match(ui.screen().split('\n').at(-1), /Esc: back/);
+  ui.output.rows = 20;
+  ui.output.emit('resize');
+  assert.doesNotMatch(ui.screen(), /Resize for QR/);
+  assert.match(ui.screen(), /QR preview opens in your browser/);
+  ui.output.emit('resize');
+  assert.equal(preview.mock.callCount(), 1);
+  assert.equal(preview.mock.calls[0].arguments[0].join('\n'), symbol);
+  assert.match(ui.screen(), /Shared link/);
+  assert.ok(ui.screen().split('\n').map(line => line.trimEnd()).join('').includes(shareUrl));
+});
+
 test('QR failure and join failure keep the UI usable and redact secret keys', async t => {
   const secret = 'A'.repeat(43);
   const shareUrl = `http://192.168.1.5:3000/r/mobile#key=${secret}`;

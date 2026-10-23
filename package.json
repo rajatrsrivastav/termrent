@@ -1,6 +1,6 @@
 {
   "name": "termrent",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Bidirectional, cross-device, zero-config encrypted file exchange CLI",
   "type": "module",
   "bin": {

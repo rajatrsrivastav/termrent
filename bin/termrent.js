@@ -20,6 +20,7 @@ import { Bonjour } from 'bonjour-service';
 
 import { generateKey, keyToBase64Url, generateRoomId } from '../lib/crypto-utils.js';
 import { createServer } from '../lib/server.js';
+import { createQrPreview } from '../lib/qr-preview.js';
 import { TerminalClient, parseShareUrl } from '../lib/terminal-client.js';
 import { supportsTerminal, startTerminalUI } from '../lib/terminal-ui.js';
 
@@ -213,7 +214,9 @@ try {
         return next;
       } catch (err) { await next.close(); throw err; }
     };
-    restoreTerminal = startTerminalUI(client, { shutdown, discovery, join: joinRoom, shareUrl, noQr: args['no-qr'] });
+    const qrPreview = createQrPreview();
+    const disposeUI = startTerminalUI(client, { shutdown, discovery, join: joinRoom, shareUrl, noQr: args['no-qr'], qrPreview });
+    restoreTerminal = () => { disposeUI(); qrPreview.dispose(); };
     discovery.start();
     process.on('uncaughtException', err => { console.error(err.message); process.exitCode = 1; restoreTerminal(); shutdown(); });
     process.on('unhandledRejection', err => { console.error(String(err)); restoreTerminal(); shutdown(); });

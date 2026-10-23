@@ -85,7 +85,8 @@ test('pairing QR uses the current full link, survives redraws, and respects size
   client.emit('status', 'Connected');
   assert.ok(ui.screen().includes(symbol.split('\n').map(line => line.trimEnd()).join('\n')));
   output.rows = 16; output.emit('resize');
-  assert.match(ui.screen(), /Resize for QR/);
+  assert.doesNotMatch(ui.screen(), /Resize for QR/);
+  assert.ok(ui.screen().includes(links[0]));
   assert.ok(!ui.screen().includes(symbol.split('\n').map(line => line.trimEnd()).join('\n')));
   output.rows = 40; output.emit('resize');
   assert.ok(ui.screen().includes(symbol.split('\n').map(line => line.trimEnd()).join('\n')));
