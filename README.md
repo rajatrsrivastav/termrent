@@ -148,6 +148,28 @@ Options:
 
 ## 🔒 Security & Threat Model
 
+### Encrypted file transfer
+
+```mermaid
+flowchart TD
+    plain["Plaintext<br/>Original file bytes"] --> encrypt["AES-256-GCM Encryption<br/>256-bit secret key + 96-bit IV"]
+    subgraph packet["Encrypted packet"]
+        direction LR
+        iv["IV<br/>12 bytes"] ~~~ ciphertext["Ciphertext<br/>Encrypted data"] ~~~ tag["Auth tag<br/>16 bytes"]
+    end
+    encrypt --> packet
+    packet --> relay["WebSocket relay<br/>Forwards the encrypted packet"]
+    relay --> decrypt["AES-256-GCM Decryption<br/>Using the same secret key"]
+    decrypt --> output["Original file bytes"]
+
+    classDef ivField fill:#191a1c,stroke:#505156,color:#fff
+    classDef ciphertextField fill:#151d2d,stroke:#475778,color:#fff
+    classDef tagField fill:#291c10,stroke:#755638,color:#fff
+    class iv ivField
+    class ciphertext ciphertextField
+    class tag tagField
+```
+
 ### Cryptography & Execution Contexts
 
 - **Client-Side Encryption**: The CLI generates a random 256-bit AES-GCM key encoded into the URL fragment (`#key=...`). URL fragments are never transmitted to the HTTP server by browsers (RFC 3986 §3.5), and the client script strips the fragment from the URL bar immediately upon loading.
