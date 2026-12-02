@@ -33,6 +33,7 @@ const { values: args } = parseArgs({
     host:  { type: 'string',  short: 'h', default: '0.0.0.0' },
     'no-qr': { type: 'boolean', default: false },
     join: { type: 'string', short: 'j' },
+    send: { type: 'string' },
     web: { type: 'boolean', default: false },
     'output-dir': { type: 'string', default: process.cwd() },
     help:  { type: 'boolean',  default: false },
@@ -53,6 +54,7 @@ if (args.help) {
     -p, --port <num>    Port to listen on (default: random)
     -h, --host <addr>   Bind address (default: 0.0.0.0)
     -j, --join <url>    Join a shared room from the terminal (quote the URL)
+        --send <file>   With --join, send one file to connected peers and exit
         --output-dir <path>  Directory for received files (default: cwd)
         --web           Web-only relay mode; no terminal transfer session
         --no-qr         Suppress QR code output
@@ -107,6 +109,28 @@ if ('NO_COLOR' in process.env || process.env.TERM === 'dumb') {
 /* ── Boot ───────────────────────────────────────────────────────────────────── */
 
 try {
+  if (args.send !== undefined) {
+    if (!args.send || !args.join || args.web) throw new Error('--send requires a file path and --join <shared-link> in terminal mode');
+    const client = new TerminalClient({ ...parseShareUrl(args.join), receiveFiles: false });
+    try {
+      const peers = await new Promise((resolve, reject) => {
+        client.once('presence', resolve);
+        client.ws.once('error', reject);
+        client.ws.once('close', (code, reason) => reject(new Error(`Room closed (${code} ${reason})`)));
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for room presence')), 15000);
+        client.once('presence', () => clearTimeout(timer));
+        client.ws.once('close', () => clearTimeout(timer));
+      });
+      if (peers < 2) throw new Error('Open the shared link on a receiving device before sending');
+      await client.sendFile(args.send);
+      const closed = once(client.ws, 'close');
+      client.ws.close(1000);
+      const [code] = await closed;
+      if (code !== 1000) throw new Error(`Connection interrupted (${code}). Check the receiver before retrying.`);
+      console.log('Sent to relay. Check the receiving device for the saved file.');
+    } finally { await client.close(); }
+    process.exit(0);
+  }
   const interactive = !args.web && supportsTerminal();
   if (args.join && !interactive) throw new Error('--join requires an interactive terminal (stdin/stdout TTY)');
   const joined = args.join ? parseShareUrl(args.join) : null;

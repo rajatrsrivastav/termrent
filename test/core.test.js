@@ -30,7 +30,7 @@ test('HTTP assets, isolation, binary relay, plaintext rejection and resource cle
   const server = await createServer({ host: '127.0.0.1' });
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address.port}`;
-  for (const path of ['/r/abc', '/app.js', '/vendor/aes.js', '/vendor/utils.js', '/health']) {
+  for (const path of ['/r/abc', '/app.js', '/transfer-limits.js', '/vendor/aes.js', '/vendor/utils.js', '/health']) {
     const res = await fetch(base + path);
     assert.equal(res.status, 200, path);
     assert.ok(res.headers.get('content-security-policy').includes("script-src 'self'"));
@@ -51,6 +51,38 @@ test('HTTP assets, isolation, binary relay, plaintext rejection and resource cle
   assert.equal((await closed)[0], 4003);
   await server.close();
   assert.deepEqual(server.rooms.stats, { rooms: 0, peers: 0 });
+});
+
+test('a browser controls its receive window and queued frames drain in order', () => {
+  const rooms = new RoomManager();
+  const peer = () => ({
+    readyState: WebSocket.OPEN, bufferedAmount: 0, messages: [],
+    send(data, opts, cb) { this.messages.push(opts.binary ? data[0] : JSON.parse(data)); cb(); },
+    pause() { this.paused = true; }, resume() { this.paused = false; }
+  });
+  const sender = peer(), browser = peer();
+  rooms.join('abc', sender);
+  rooms.join('abc', browser);
+  const control = (target, type, bytes) => rooms.receiveControl('abc', target, Buffer.from(JSON.stringify({ type, bytes })));
+  const mib = 1024 * 1024;
+  assert.equal(control(browser, 'receive_window', 4 * mib), true);
+  assert.equal(control(browser, 'receive_window', 4 * mib), false);
+  assert.equal(control(browser, 'receive_credit', -1), false);
+  for (let i = 0; i < 6; i++) rooms.broadcast('abc', sender, Buffer.alloc(mib, i));
+  assert.deepEqual(browser.messages.filter(Number.isInteger), [0, 1, 2, 3]);
+  assert.equal(sender.paused, true);
+  const observer = peer();
+  rooms.join('abc', observer);
+  assert.equal(browser.messages.at(-1), 3);
+  assert.equal(control(browser, 'receive_credit', 2 * mib), true);
+  assert.deepEqual(browser.messages.filter(Number.isInteger), [0, 1, 2, 3, 4, 5]);
+  assert.equal(browser.messages.at(-1).count, 3);
+  assert.equal(sender.paused, false);
+  assert.equal(control(sender, 'receive_window', 4 * mib), true);
+  rooms.broadcast('abc', sender, Buffer.alloc(2 * mib, 6));
+  assert.deepEqual(sender.messages.at(-1), { type: 'send_paused', paused: true });
+  rooms.leave('abc', browser);
+  assert.deepEqual(sender.messages.at(-2), { type: 'send_paused', paused: false });
 });
 
 test('room activity refreshes expiry and slow consumers are disconnected', t => {

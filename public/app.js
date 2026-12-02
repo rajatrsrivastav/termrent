@@ -8,10 +8,13 @@
  *  • After import, the fragment is wiped via history.replaceState.
  *  • The server is a blind relay — it cannot decrypt anything.
  * ═══════════════════════════════════════════════════════════════════════════ */
+import { CHUNK as CHUNK_SIZE, MAX_FILE, RESUME_MS } from './transfer-limits.js';
+
+import { checkpoint, discardStage, readBatch, sweepStages } from './staging.js';
+
 (function () {
   'use strict';
 
-  const CHUNK_SIZE = 256 * 1024; // 256 KiB per chunk
   const IV_LEN     = 12;
   const TAG_LEN    = 16;         // GCM default auth tag length (bytes)
 
@@ -29,7 +32,7 @@
   /* ── Utility ───────────────────────────────────────────────────────────── */
   function formatBytes(b) {
     if (b === 0) return '0 B';
-    const k = 1024, units = ['B','KB','MB','GB','TB'];
+    const k = 1024, units = ['B','KiB','MiB','GiB','TiB','PiB'];
     const i = Math.floor(Math.log(b) / Math.log(k));
     return parseFloat((b / Math.pow(k, i)).toFixed(1)) + ' ' + units[i];
   }
@@ -69,6 +72,77 @@
   }
   const ROOM_ID = pathMatch[1];
 
+  const prefix = 'termrent:' + ROOM_ID + ':';
+  const session = {
+    get(name) { try { return JSON.parse(sessionStorage.getItem(prefix + name)); } catch { return null; } },
+    put(name, value) { if (left) return false; try { sessionStorage.setItem(prefix + name, JSON.stringify(value)); return true; } catch { return false; } },
+    remove(name) { try { sessionStorage.removeItem(prefix + name); } catch { /* storage disabled */ } },
+  };
+  let left = false;
+  let pending = null;
+  let cancelled = false;
+  let activeUpload;
+  let uploadTiming;
+  let offsetReply;
+  let downloads = {};
+  const actions = document.getElementById('resumeActions');
+  function action(label, callback, parent = actions) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.onclick = callback;
+    parent.append(button);
+    return button;
+  }
+  function forgetDownload(id) {
+    const stage = downloads[id]?.stage;
+    delete downloads[id];
+    session.put('downloads', downloads);
+    if (stage) return discardStage(stage).catch(() => {});
+  }
+  async function control(msg) {
+    const connection = ws;
+    const bytes = new TextEncoder().encode(JSON.stringify(msg));
+    const packet = new Uint8Array(1 + bytes.length);
+    packet.set(bytes, 1);
+    const encrypted = await encryptLocal(packet);
+    if (connection?.readyState === WebSocket.OPEN) connection.send(encrypted);
+  }
+  function clearUpload() {
+    pending = null;
+    uploadTiming = null;
+    session.remove('upload');
+    actions.replaceChildren();
+  }
+  function cancelUpload() {
+    cancelled = true;
+    if (pending) void control({ type: 'cancel', transferId: pending.transferId, source: pending.source });
+    offsetReply?.(-1);
+    clearUpload();
+  }
+  function showPending(message) {
+    actions.textContent = message + ' ';
+    action('Cancel', cancelUpload);
+    if (message.includes('expired') || message.includes('unavailable')) action('Restart', () => {
+      cancelUpload();
+      document.getElementById('fileInput').click();
+    });
+  }
+  document.getElementById('leaveRoom').onclick = async () => {
+    left = true;
+    const cancellations = Object.values(downloads).map(meta => control({ type: 'cancel', transferId: meta.transferId, source: meta.source }));
+    if (pending) cancellations.push(control({ type: 'cancel', transferId: pending.transferId, source: pending.source }));
+    cancelled = true;
+    clearUpload();
+    await receiveQueue;
+    await Promise.all(Object.keys(downloads).map(forgetDownload));
+    session.remove('downloads');
+    session.remove('key');
+    await Promise.allSettled(cancellations);
+    ws?.close();
+    location.replace(location.pathname);
+  };
+
   /* ══════════════════════════════════════════════════════════════════════════
    *  KEY EXTRACTION & IMPORT
    *
@@ -81,7 +155,8 @@
   let rawKey = null;
 
   async function importKeyFromFragment() {
-    const hash = window.location.hash; // e.g. "#key=abc123..."
+    const previous = session.get('key');
+    const hash = window.location.hash || (previous ? '#key=' + previous : ''); // e.g. "#key=abc123..."
     if (!hash || !hash.startsWith('#key=')) {
       showError('Missing encryption key in URL fragment. Cannot proceed.');
       throw new Error('No key in URL fragment');
@@ -104,6 +179,16 @@
       throw new Error(`Bad key length: ${rawKey.byteLength}`);
     }
 
+    if (previous !== b64url) {
+      downloads = session.get('downloads') || {};
+      for (const id of Object.keys(downloads)) forgetDownload(id);
+      session.remove('upload');
+    }
+    if (!session.put('key', b64url)) log('Tab storage is unavailable. Reopen the shared link after a reload.');
+    pending = session.get('upload');
+    downloads = session.get('downloads') || {};
+    if (pending) pending.sent = false;
+    if (pending) showPending(Date.now() - pending.updated > RESUME_MS ? 'Resume window expired.' : 'Select the same file to resume.');
     if (window.crypto && window.crypto.subtle) {
       // Import as a non-extractable CryptoKey
       cryptoKey = await crypto.subtle.importKey(
@@ -116,11 +201,9 @@
       rawKey.fill(0);
       rawKey = null;
     } else {
-      log('⚠ WebCrypto missing (HTTP). Loading fallback...');
       try {
         const module = await import('/vendor/aes.js');
         nobleGcm = module.gcm;
-        log('✅ Loaded JavaScript AES-GCM fallback');
       } catch (err) {
         showError('Browser lacks WebCrypto (HTTP) and fallback failed to load.');
         throw err;
@@ -130,7 +213,7 @@
     // Wipe the key from the URL bar immediately
     history.replaceState(null, '', window.location.pathname + window.location.search);
 
-    log('🔐 Encryption key imported & wiped from URL');
+    log(cryptoKey ? 'Encryption ready (WebCrypto AES-GCM).' : 'Encryption ready (JavaScript AES-GCM).');
     return cryptoKey || rawKey;
   }
 
@@ -144,11 +227,49 @@
    *  ciphertext, unlike Node's crypto which returns them separately.
    * ══════════════════════════════════════════════════════════════════════════ */
 
-  /**
-   * @param {ArrayBuffer} plaintext
-   * @returns {Promise<ArrayBuffer>}  — [IV (12)] [ciphertext + tag]
-   */
-  async function encryptChunk(plaintext) {
+  const workers = [];
+  let workerIndex = 0;
+  let workersEnabled = typeof Worker !== 'undefined';
+  async function workerCipher(buffer, operation, runLocally, transfer = []) {
+    if (!workersEnabled) return runLocally();
+    const slot = workerIndex++ % 4;
+    try {
+      if (!workers[slot]) {
+        const worker = new Worker('/cipher-worker.js', { type: 'module' });
+        const jobs = [];
+        const stop = () => {
+          worker.terminate();
+          for (const job of jobs.splice(0)) {
+            clearTimeout(job.timer);
+            job.reject(new Error('Encryption worker unavailable'));
+          }
+        };
+        worker.onerror = stop;
+        worker.onmessageerror = stop;
+        worker.onmessage = ({ data }) => {
+          const job = jobs.shift();
+          clearTimeout(job.timer);
+          if (data.error) job.reject(new Error(data.error));
+          else job.resolve(data);
+        };
+        worker.postMessage({ key: rawKey });
+        workers[slot] = { worker, jobs, stop, responded: false };
+      }
+      const lane = workers[slot];
+      const result = await new Promise((resolve, reject) => {
+        const timer = setTimeout(lane.stop, lane.responded ? 30000 : 3000);
+        lane.jobs.push({ resolve, reject, timer });
+        lane.worker.postMessage({ buffer, operation }, transfer);
+      });
+      lane.responded = true;
+      return result;
+    } catch {
+      if (workersEnabled) log('Continuing with JavaScript encryption on this page.');
+      workersEnabled = false;
+      return runLocally();
+    }
+  }
+  async function encryptLocal(plaintext) {
     const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
     let ciphertext;
 
@@ -160,13 +281,13 @@
       );
     } else {
       const cipher = nobleGcm(rawKey, iv);
-      ciphertext = cipher.encrypt(new Uint8Array(plaintext));
+      ciphertext = cipher.encrypt(plaintext);
     }
 
     // Prepend IV
     const out = new Uint8Array(IV_LEN + ciphertext.byteLength);
     out.set(iv, 0);
-    out.set(new Uint8Array(ciphertext), IV_LEN);
+    out.set(cryptoKey ? new Uint8Array(ciphertext) : ciphertext, IV_LEN);
     return out.buffer;
   }
 
@@ -257,7 +378,50 @@
   let peerCount = 0;
   let receiveQueue = Promise.resolve();
   let queuedBytes = 0;
-  const MAX_FILE_SIZE = 64 * 1024 * 1024;
+  let queuedFrames = 0;
+  const MEMORY_FILE_SIZE = 8 * 1024 * 1024;
+  const BATCH_SIZE = 2 * 1024 * 1024;
+  const MEMORY_BUDGET = 256 * 1024 * 1024;
+  let storagePromise;
+  function openStorage() {
+    if (!storagePromise) storagePromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open('termrent-download-staging', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('batches');
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result);
+    }).catch(error => { storagePromise = null; throw error; });
+    return storagePromise;
+  }
+
+  function appendBatch(levels, blob) {
+    // Roll up consecutive batches so bookkeeping stays small even for very
+    // large files. The highest level contains the oldest bytes.
+    for (let level = 0; ; level++) {
+      const group = levels[level] ??= [];
+      group.push(blob);
+      if (group.length < 64) return;
+      blob = new Blob(group);
+      levels[level] = [];
+    }
+  }
+  // Keep browser-managed Blob handles for completed batches. Write, clone and
+  // delete in one transaction so even a tab crash cannot leave a plaintext record.
+  async function storeBatch(state) {
+    const db = await openStorage();
+    const blob = new Blob(state.parts);
+    const staged = await new Promise((resolve, reject) => {
+      const tx = db.transaction('batches', 'readwrite');
+      const store = tx.objectStore('batches');
+      store.put(blob, 'current');
+      const read = store.get('current');
+      store.delete('current');
+      tx.oncomplete = () => resolve(read.result);
+      tx.onabort = () => reject(tx.error || new Error('Storage transaction interrupted'));
+    });
+    appendBatch(state.batches, staged);
+    state.parts = [];
+    state.batchBytes = 0;
+  }
   const MAX_INCOMING = 4;
   const completedDownloads = new Map();
   function releaseDownload(url) {
@@ -267,6 +431,24 @@
     clearTimeout(item.timer);
     item.card.setStatus('Download link expired; resend if needed.');
     completedDownloads.delete(url);
+  }
+  function useMemory(state) {
+    let reserved = state.fileSize;
+    for (const other of incomingFiles.values()) {
+      if (other !== state && other.memory) reserved += other.fileSize;
+    }
+    if (reserved > MEMORY_BUDGET) {
+      throw new Error('Browser storage is unavailable. The shared memory fallback holds 256 MiB. Allow site storage, finish other downloads, or receive in the terminal.');
+    }
+    for (const item of completedDownloads.values()) if (item.memory) reserved += item.size;
+    for (const [url, item] of completedDownloads) {
+      if (reserved <= MEMORY_BUDGET) break;
+      if (item.memory) {
+        releaseDownload(url);
+        reserved -= item.size;
+      }
+    }
+    state.memory = true;
   }
   function clearIncoming(reason) {
     for (const state of incomingFiles.values()) state.card.setStatus(reason, 'error');
@@ -283,15 +465,18 @@
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const url   = `${proto}://${window.location.host}/ws/${ROOM_ID}`;
 
-    ws = new WebSocket(url);
+    if (left) return;
+    const connection = new WebSocket(url);
+    ws = connection;
     ws.binaryType = 'arraybuffer';
 
     ws.addEventListener('open', () => {
+      connection.send(JSON.stringify({ type: 'receive_window', bytes: 4 * 1024 * 1024 }));
       reconnectAttempts = 0;
       $statusDot.className = 'status-dot connected';
-      $statusText.textContent = 'Connected';
+      $statusText.textContent = 'Waiting for the other device';
       hideError();
-      log('🟢 Connected to relay');
+      log(`Connected to relay for room ${ROOM_ID}.`);
     });
 
     ws.addEventListener('close', (e) => {
@@ -299,17 +484,19 @@
       $statusText.textContent = 'Disconnected';
       peerCount = 0;
       $peerCount.textContent = '';
-      clearIncoming('Transfer interrupted; please resend.');
+      clearIncoming('Waiting for the other device');
 
+      if (left) return;
       if (e.code === 4001) {
         showError('Room expired due to inactivity.');
-        log('🔴 Room expired');
+        log('Room expired');
         return;
       }
+      if (e.code === 4004) showError('Receiver fell behind. Reconnect and retry, or receive in the terminal.');
       if (e.code === 4003) { showError('Incompatible client protocol. Reopen the shared link.'); return; }
       if (e.code === 4002) {
         showError('Room is full.');
-        log('🔴 Room full');
+        log('Room full');
         return;
       }
 
@@ -317,13 +504,13 @@
       if (reconnectAttempts < MAX_RECONNECT) {
         const delay = RECONNECT_BASE_MS * Math.pow(1.5, reconnectAttempts);
         reconnectAttempts++;
-        $statusText.textContent = `Reconnecting in ${(delay / 1000).toFixed(0)}s…`;
-        log(`↻ Reconnecting (attempt ${reconnectAttempts})…`);
+        $statusText.textContent = 'Reconnecting…';
+        log(`Reconnecting (attempt ${reconnectAttempts})…`);
         setTimeout(connectWS, delay);
       } else {
         showError('Unable to reconnect. Please reload the page.');
         $statusDot.className = 'status-dot error';
-        log('🔴 Max reconnect attempts reached');
+        log('Max reconnect attempts reached');
       }
     });
 
@@ -331,60 +518,125 @@
       $statusDot.className = 'status-dot error';
     });
 
-    const connection = ws;
     ws.addEventListener('message', (event) => {
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'send_paused') {
+            connection.uploadPaused = msg.paused === true;
+            return;
+          }
+        } catch { /* The normal receive path reports invalid control frames. */ }
+      }
       const size = typeof event.data === 'string' ? event.data.length * 2 : event.data.byteLength;
-      if (queuedBytes + size > 8 * 1024 * 1024) {
+      if (queuedFrames >= 1024 || queuedBytes + size > 8 * 1024 * 1024) {
         connection.close(4003, 'Receive capacity exceeded');
         showError('Receiver overloaded; reopen the link and resend.');
         return;
       }
+      queuedFrames++;
       queuedBytes += size;
+      const decrypted = event.data instanceof ArrayBuffer
+        ? (!cryptoKey && event.data.byteLength >= CHUNK_SIZE && typeof Worker !== 'undefined'
+          ? workerCipher(event.data, 'decrypt', () => decryptChunk(event.data)) : decryptChunk(event.data)) : null;
+      decrypted?.catch(() => {});
+      let transferId;
       receiveQueue = receiveQueue.then(async () => {
-        if (ws !== connection || connection.readyState !== WebSocket.OPEN) return;
+        if (left || ws !== connection || connection.readyState !== WebSocket.OPEN) return;
         if (event.data instanceof ArrayBuffer) {
-          const plaintext = new Uint8Array(await decryptChunk(event.data));
+          const plaintext = new Uint8Array(await decrypted);
           if (plaintext[0] === 0) {
             const msg = JSON.parse(new TextDecoder().decode(plaintext.subarray(1)));
-            if (msg.type === 'file_offer') handleFileOffer(msg);
-            else if (msg.type === 'file_done') handleFileDone(msg);
+            if (msg.type === 'file_offer') await handleFileOffer(msg, connection);
+            else if (msg.type === 'resume_offset' && pending?.transferId === msg.transferId && pending.source === msg.source) offsetReply?.(msg.offset);
+            else if (msg.type === 'received' && pending?.transferId === msg.transferId && pending.source === msg.source) {
+              let message = `Receiver confirmed ${pending.fileName}`;
+              if (uploadTiming?.id === msg.transferId) {
+                const seconds = (performance.now() - uploadTiming.started) / 1000;
+                const mib = uploadTiming.bytes / 1024 ** 2;
+                message += ` · ${(mib / seconds).toFixed(1)} MiB/s over ${seconds.toFixed(2)} s`;
+                log(`File check ${uploadTiming.check.toFixed(2)} s · waiting for file reads/encryption ${(uploadTiming.prepare / 1000).toFixed(2)} s · waiting for socket/relay ${(uploadTiming.drain / 1000).toFixed(2)} s`);
+              }
+              log(message);
+              offsetReply?.('complete');
+              clearUpload();
+            }
+            else if (msg.type === 'resume_start' || msg.type === 'resume_refused') {
+              const state = incomingFiles.get(msg.stream);
+              if (state && state.id === msg.transferId && !state.started) {
+                if (msg.type === 'resume_refused') failDownload(state, 'Source changed or resume window expired.');
+                else if (msg.source === state.source && msg.offset === state.receivedBytes) state.started = true;
+              }
+            }
+            else if (msg.type === 'cancel') {
+              const state = incomingFiles.get(msg.transferId);
+              if (state?.source && state.source === msg.source) failDownload(state, 'Cancelled by sender.');
+              if (pending?.transferId === msg.transferId && pending.source === msg.source && peerCount === 2) {
+                cancelled = true;
+                clearUpload();
+              }
+            }
+            else if (['file_preparing', 'resume_download', 'resume_upload', 'resume_offset', 'received', 'restart_request'].includes(msg.type)) { /* For another endpoint. */ }
+            else if (msg.type === 'file_done') {
+              transferId = msg.transferId;
+              handleFileDone(msg);
+            }
             else throw new Error('Unknown encrypted message');
           } else if (plaintext[0] === 1) {
-            handleBinaryMessage(plaintext.subarray(1));
+            if (plaintext.length < 21) throw new Error('Malformed chunk');
+            transferId = new TextDecoder().decode(plaintext.subarray(1, 17));
+            await handleBinaryMessage(transferId, plaintext.subarray(1), event.data);
           } else throw new Error('Unknown packet type');
           return;
         }
         const msg = JSON.parse(event.data);
         if (msg.type === 'peer_count') {
-          if (msg.count < peerCount) clearIncoming('Peer disconnected; please resend.');
+          if (msg.count > 2 && pending) { pending.multiple = true; if (!pending.quick) session.put('upload', pending); }
+          if (msg.count < peerCount) {
+            if (msg.count < 2) clearIncoming('Waiting for the other device');
+            else for (const state of incomingFiles.values()) {
+              state.card.setStatus('Peer disconnected; waiting for remaining data.');
+            }
+          }
+          const rejoined = peerCount < 2 && msg.count >= 2;
           peerCount = msg.count;
+          $statusText.textContent = msg.count < 2 ? 'Waiting for the other device' : 'Connected';
+          if (rejoined) await restoreDownloads();
           $peerCount.style.display = '';
           const devices = msg.deviceCount ?? msg.count;
           $peerCount.textContent = devices + (devices === 1 ? ' device' : ' devices');
         } else if (msg.type === 'room_expired') showError('Room expired due to inactivity.');
       }).catch((err) => {
-        clearIncoming('Invalid or incomplete transfer; please resend.');
+        const state = incomingFiles.get(transferId);
+        if (state) failDownload(state, err.message);
         showError('Could not receive transfer: ' + err.message);
-      }).finally(() => { queuedBytes -= size; });
+      }).finally(() => {
+        queuedFrames--;
+        queuedBytes -= size;
+        if (event.data instanceof ArrayBuffer && connection.readyState === WebSocket.OPEN) {
+          connection.send(JSON.stringify({ type: 'receive_credit', bytes: size }));
+        }
+      });
     });
   }
 
   /* ── Handle incoming file offer ─────────────────────────────────────────── */
 
-  function handleFileOffer(msg) {
+  async function handleFileOffer(msg, connection) {
     const { transferId, fileName, fileSize, totalChunks } = msg;
     if (!/^[a-f0-9]{16}$/.test(transferId) || typeof fileName !== 'string' ||
         fileName.length < 1 || fileName.length > 255 || !Number.isSafeInteger(fileSize) ||
-        fileSize < 0 || fileSize > MAX_FILE_SIZE || totalChunks !== Math.ceil(fileSize / CHUNK_SIZE) ||
+        fileSize < 0 || fileSize > MAX_FILE || totalChunks !== Math.ceil(fileSize / CHUNK_SIZE) ||
         incomingFiles.has(transferId) || incomingFiles.size >= MAX_INCOMING) {
-      throw new Error('Invalid offer or receive capacity exceeded (4 files, 64 MiB each)');
+      throw new Error('Invalid file offer or four downloads already in progress');
     }
-    log(`📥 Incoming: ${fileName} (${formatBytes(fileSize)})`);
+    log(`Incoming: ${fileName} (${formatBytes(fileSize)})`);
 
     const card = createTransferCard('download', fileName, fileSize);
-    card.setStatus(`0 / ${totalChunks} chunks`);
+    card.setStatus(`0 B of ${formatBytes(fileSize)} received`);
 
-    incomingFiles.set(transferId, {
+    const state = {
+      id: transferId, source: msg.source, started: true, packets: [], batchIndex: 0,
       fileName,
       fileSize,
       totalChunks,
@@ -392,42 +644,136 @@
       receivedBytes: 0,
       updatedAt: Date.now(),
       parts: [],
+      batches: [],
+      batchBytes: 0,
       card,
-    });
+    };
+    try {
+      if (fileSize <= MEMORY_FILE_SIZE) useMemory(state);
+      else {
+        try { await openStorage(); } catch { useMemory(state); }
+      }
+    } catch (error) {
+      card.setStatus(error.message, 'error');
+      throw error;
+    }
+    if (connection.readyState !== WebSocket.OPEN) {
+      card.setStatus('Transfer interrupted; please resend.', 'error');
+      return;
+    }
+    if (msg.source && !msg.restoring) {
+      downloads[transferId] = { stage: genId() + genId(), transferId, fileName, fileSize, totalChunks, source: msg.source, updated: Date.now() };
+      session.put('downloads', downloads);
+    }
+    action('Cancel', () => {
+      void control({ type: 'cancel', transferId: state.id, source: state.source });
+      failDownload(state, 'Cancelled.');
+    }, card.el);
+    incomingFiles.set(transferId, state);
+    return state;
   }
 
   /* ── Handle binary (encrypted chunk) ────────────────────────────────────── */
 
-  function handleBinaryMessage(view) {
-    if (view.byteLength < 20) throw new Error('Malformed chunk');
-    const transferId = new TextDecoder().decode(view.subarray(0, 16));
+  function failDownload(state, reason) {
+    state.card.el.querySelector('button')?.remove();
+    state.card.setStatus(reason, 'error');
+    for (const [key, entry] of incomingFiles) if (entry === state) incomingFiles.delete(key);
+    forgetDownload(state.id);
+    action('Restart', () => {
+      void control({ type: 'restart_request', transferId: state.id });
+      state.card.setStatus('Restart requested. Choose the file on the sending device and send it again.');
+      state.card.el.querySelector('button')?.remove();
+    }, state.card.el);
+  }
+  async function restoreDownloads() {
+    for (const meta of Object.values(downloads)) {
+      if ([...incomingFiles.values()].some(state => state.id === meta.transferId)) continue;
+      const state = await handleFileOffer({ ...meta, restoring: true }, ws);
+      if (!state) continue;
+      try {
+        if (meta.unavailable) throw new Error('Browser storage unavailable.');
+        if (Date.now() - meta.updated > RESUME_MS) throw new Error('Resume window expired.');
+        while (true) {
+          const batch = await readBatch(meta.stage, state.batchIndex);
+          if (!batch) break;
+          for (const packet of batch.packets) {
+            const plain = new Uint8Array(await decryptChunk(packet));
+            if (plain[0] !== 1 || new TextDecoder().decode(plain.subarray(1, 17)) !== batch.stream) throw new Error('Staged transfer identity changed.');
+            await handleBinaryMessage(state.id, plain.subarray(1));
+          }
+          state.batchIndex++;
+        }
+        const stream = genId();
+        incomingFiles.delete(state.id);
+        incomingFiles.set(stream, state);
+        state.started = false;
+        const status = `Resuming from ${formatBytes(state.receivedBytes)} of ${formatBytes(state.fileSize)}`;
+        state.card.setStatus(status);
+        log(status);
+        await control({ type: 'resume_download', transferId: state.id, source: state.source, stream, offset: state.receivedBytes });
+      } catch (error) { failDownload(state, error.message); }
+    }
+  }
+  async function handleBinaryMessage(transferId, view, encrypted) {
     const index = new DataView(view.buffer, view.byteOffset + 16, 4).getUint32(0);
     const state = incomingFiles.get(transferId);
-    if (!state) throw new Error('Unknown transfer');
-    const bytes = view.slice(20);
+    if (!state || !state.started) return; // Late join or a transfer that already failed.
+    const bytes = view.subarray(20);
     const expected = Math.min(CHUNK_SIZE, state.fileSize - state.receivedBytes);
     if (index !== state.receivedChunks || state.receivedChunks >= state.totalChunks || bytes.length !== expected) {
       throw new Error('Out-of-order or invalid chunk');
     }
+    if (encrypted && !state.stageUnavailable && downloads[state.id]) state.packets.push(encrypted);
     state.parts.push(bytes);
+    state.batchBytes += bytes.length;
+    if (state.batchBytes >= BATCH_SIZE) {
+      if (!state.memory) {
+        try { await storeBatch(state); } catch { useMemory(state); }
+      }
+      if (state.memory) {
+        appendBatch(state.batches, new Blob(state.parts));
+        state.parts = [];
+        state.batchBytes = 0;
+      }
+    }
+    if (incomingFiles.get(transferId) !== state) return;
     state.receivedChunks++;
     state.receivedBytes += bytes.length;
     state.updatedAt = Date.now();
+    if (state.packets.length && (state.packets.length >= BATCH_SIZE / CHUNK_SIZE || state.receivedBytes === state.fileSize)) {
+      const meta = downloads[state.id];
+      if (meta) {
+        try {
+          await checkpoint(meta.stage, state.batchIndex, transferId, state.packets, Date.now() + RESUME_MS);
+          state.batchIndex++;
+          meta.updated = Date.now();
+          session.put('downloads', downloads);
+        } catch {
+          meta.unavailable = true;
+          session.put('downloads', downloads);
+          state.stageUnavailable = true;
+        }
+      }
+      state.packets = [];
+    }
+    if (state.lastPaint && performance.now() - state.lastPaint < 100 && state.receivedBytes !== state.fileSize) return;
+    state.lastPaint = performance.now();
     state.card.setProgress(state.receivedBytes / state.fileSize * 100);
-    state.card.setStatus(`${state.receivedChunks} / ${state.totalChunks} chunks`);
+    state.card.setStatus(`${formatBytes(state.receivedBytes)} of ${formatBytes(state.fileSize)} received`);
   }
 
   /* ── Handle file_done — assemble & download ─────────────────────────────── */
 
   function handleFileDone(msg) {
     const state = incomingFiles.get(msg.transferId);
-    if (!state) return;
+    if (!state?.started) return;
 
     if (state.receivedChunks !== state.totalChunks || state.receivedBytes !== state.fileSize) {
       throw new Error('Incomplete file');
     }
     // Assemble the file
-    const blob = new Blob(state.parts);
+    const blob = new Blob([...state.batches.reverse().flat(), ...state.parts]);
     const url  = URL.createObjectURL(blob);
 
     // Attempt auto-download
@@ -439,17 +785,20 @@
     a.remove();
 
     // Keep URL alive for 10 minutes in case user needs to click it manually
-    completedDownloads.set(url, { size: blob.size, card: state.card,
+    completedDownloads.set(url, { size: blob.size, memory: state.memory, card: state.card,
       timer: setTimeout(() => releaseDownload(url), 10 * 60 * 1000) });
-    while (completedDownloads.size > 32 || [...completedDownloads.values()].reduce((n, item) => n + item.size, 0) > 128 * 1024 * 1024) {
+    while (completedDownloads.size > 1 && (completedDownloads.size > 32 || [...completedDownloads.values()].reduce((n, item) => n + item.size, 0) > 128 * 1024 * 1024)) {
       releaseDownload(completedDownloads.keys().next().value);
     }
 
     state.card.setProgress(100);
     // Provide a manual fallback link in the UI
     state.card.setDownloadLink(url, state.fileName);
-    log(`✅ ${state.fileName} ready for download`);
+    log(`${state.fileName} ready for download`);
 
+    state.card.el.querySelector('button')?.remove();
+    forgetDownload(state.id);
+    if (state.source) void control({ type: 'received', transferId: state.id, source: state.source });
     incomingFiles.delete(msg.transferId);
   }
 
@@ -457,56 +806,179 @@
    *  SENDING FILES
    * ══════════════════════════════════════════════════════════════════════════ */
 
-  async function sendFile(file) {
-    let card;
+  async function fingerprint(file, progress) {
+    const { sha256 } = await import('/hashes/sha2.js');
+    // A fixed-size tree fingerprint works with bounded reads on insecure LAN origins.
+    const root = sha256.create();
+    const block = 2 * 1024 * 1024;
+    const hashBlock = async start => {
+      const slice = file.slice(start, start + block);
+      const buffer = await slice.arrayBuffer();
+      if (cryptoKey) return new Uint8Array(await crypto.subtle.digest('SHA-256', buffer));
+      if (workersEnabled) {
+        // A failed worker can reread this immutable slice after ownership transfers.
+        return new Uint8Array(await workerCipher(buffer, 'hash', async () =>
+          sha256(new Uint8Array(await slice.arrayBuffer())), [buffer]));
+      }
+      return sha256(new Uint8Array(buffer));
+    };
+    for (let offset = 0; offset < file.size; offset += 4 * block) {
+      const jobs = [];
+      for (let start = offset; start < Math.min(file.size, offset + 4 * block); start += block) jobs.push(hashBlock(start));
+      for (const hash of await Promise.all(jobs)) root.update(hash);
+      progress(Math.min(offset + 4 * block, file.size));
+      if (cancelled) throw new Error('Cancelled.');
+    }
+    return Array.from(root.digest(), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function sendFile(file, card) {
     try {
       const connection = ws;
       if (!connection || connection.readyState !== WebSocket.OPEN || peerCount < 2) {
         throw new Error('Connect another terminal session or browser tab with the same link before sending.');
       }
-      if (file.size > MAX_FILE_SIZE) throw new Error('Files are limited to 64 MiB each.');
+      if (!Number.isSafeInteger(file.size) || file.size > MAX_FILE) throw new Error('Maximum file size is 1 PiB.');
+      if (!file.name || file.name.length > 255) throw new Error('Filename must contain 1 to 255 characters.');
       if (!cryptoKey && !rawKey) throw new Error('Encryption key not loaded.');
-      const transferId = genId();
+      cancelled = false;
+      const previous = pending?.sent || pending?.quick ? null : pending;
+      if (previous && (previous.multiple || peerCount !== 2)) throw new Error('Resume unavailable with multiple receivers.');
+      if (previous && Date.now() - previous.updated > RESUME_MS) throw new Error('Resume window expired.');
+      if (previous && (file.name !== previous.fileName || file.size !== previous.fileSize)) throw new Error('Different file. Select the same file to resume.');
+      activeUpload = true;
+      const quick = !previous && document.getElementById('quickSend').checked;
+      let source;
+      let checkSeconds = 0;
+      if (quick) {
+        session.remove('upload');
+        source = genId() + genId();
+      } else {
+        card.setStatus('Checking file so it can resume after an interruption…');
+        await control({ type: 'file_preparing', fileName: file.name });
+        const checking = performance.now();
+        source = await fingerprint(file, bytes => card.setStatus(`Checked ${formatBytes(bytes)} of ${formatBytes(file.size)}`));
+        checkSeconds = (performance.now() - checking) / 1000;
+      }
+      if (previous && previous.source !== source) throw new Error('Different file. Select the same file to resume.');
+      const transferId = previous?.transferId ?? genId();
+      pending = { quick, multiple: peerCount > 2, offered: previous?.offered ?? 0, transferId, source, fileName: file.name, fileSize: file.size, updated: Date.now() };
+      if (!pending.quick) session.put('upload', pending);
+      activeUpload = true;
+      showPending('Sending ' + file.name);
+      hideError();
+      let startOffset = 0;
+      if (previous) {
+        const response = new Promise(resolve => {
+          const timeout = setTimeout(() => resolve(-1), 4000);
+          offsetReply = value => { clearTimeout(timeout); resolve(value); };
+        });
+        await control({ type: 'resume_upload', transferId, source });
+        startOffset = await response;
+        offsetReply = null;
+        if (startOffset === 'complete') { card.setStatus('Already saved by receiver.', 'done'); return; }
+        if (cancelled) throw new Error('Cancelled.');
+        if (!Number.isSafeInteger(startOffset) || startOffset < 0 || startOffset > file.size ||
+            (startOffset > previous.offered || (startOffset !== file.size && startOffset % CHUNK_SIZE))) throw new Error('Receiver checkpoint unavailable or expired.');
+        const status = `Resuming from ${formatBytes(startOffset)} of ${formatBytes(file.size)}`;
+        showPending(status);
+        log(status);
+      }
       const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-      card = createTransferCard('upload', file.name, file.size);
-      const send = async (packet) => {
-        const encrypted = await encryptChunk(packet);
+      const timing = { id: transferId, bytes: file.size - startOffset, started: performance.now(), check: checkSeconds, prepare: 0, drain: 0 };
+      uploadTiming = timing;
+      log(`Sending ${file.name}`);
+      const send = async (encrypted) => {
+        const waiting = performance.now();
         const deadline = Date.now() + 30000;
-        while (connection.bufferedAmount > 1024 * 1024) {
+        while (connection.uploadPaused || connection.bufferedAmount > 1024 * 1024) {
           if (connection.readyState !== WebSocket.OPEN || Date.now() > deadline) throw new Error('Connection stalled');
-          await new Promise(resolve => setTimeout(resolve, 25));
+          await new Promise(resolve => setTimeout(resolve, 4));
         }
+        timing.drain += performance.now() - waiting;
         if (ws !== connection || connection.readyState !== WebSocket.OPEN || peerCount < 2) throw new Error('Peer disconnected');
         connection.send(encrypted);
       };
-      const control = (msg) => send(new Uint8Array([0, ...new TextEncoder().encode(JSON.stringify(msg))]));
-      await control({ type: 'file_offer', transferId, fileName: file.name, fileSize: file.size, totalChunks });
-      for (let index = 0; index < totalChunks; index++) {
-        const raw = new Uint8Array(await file.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE).arrayBuffer());
-        const packet = new Uint8Array(21 + raw.length);
-        packet[0] = 1;
-        packet.set(new TextEncoder().encode(transferId), 1);
-        new DataView(packet.buffer).setUint32(17, index);
-        packet.set(raw, 21);
-        await send(packet);
-        card.setProgress((index + 1) / totalChunks * 100);
+      const sendControl = async msg => send(await encryptLocal(new Uint8Array([0, ...new TextEncoder().encode(JSON.stringify(msg))])));
+      if (!previous) await sendControl({ type: 'file_offer', transferId, source, fileName: file.name, fileSize: file.size, totalChunks });
+      const idBytes = new TextEncoder().encode(transferId);
+      let lastPaint = 0;
+      const prepare = async start => {
+        const bytes = new Uint8Array(await file.slice(start, start + BATCH_SIZE).arrayBuffer());
+        if (cancelled || left) throw new Error('Cancelled.');
+        const packets = [];
+        for (let offset = 0; offset < bytes.length; offset += CHUNK_SIZE) {
+          const raw = bytes.subarray(offset, offset + CHUNK_SIZE);
+          const makePacket = () => {
+            const packet = new Uint8Array(21 + raw.length);
+            packet[0] = 1;
+            packet.set(idBytes, 1);
+            new DataView(packet.buffer).setUint32(17, (start + offset) / CHUNK_SIZE);
+            packet.set(raw, 21);
+            return packet;
+          };
+          const packet = makePacket();
+          if (!cryptoKey && workersEnabled) {
+            packets.push(workerCipher(packet.buffer, 'encrypt', () => encryptLocal(makePacket()), [packet.buffer]));
+          } else packets.push(encryptLocal(packet));
+        }
+        return Promise.all(packets);
+      };
+      // Two batches at most: one drains in order while the next is prepared.
+      let next = startOffset < file.size ? prepare(startOffset) : null;
+      for (let start = startOffset; start < file.size; start += BATCH_SIZE) {
+        const end = Math.min(start + BATCH_SIZE, file.size);
+        const current = next;
+        next = end < file.size ? prepare(end) : null;
+        next?.catch(() => {}); // The current send can fail before the next await.
+        const waiting = performance.now();
+        const ready = await current;
+        timing.prepare += performance.now() - waiting;
+        if (pending) {
+          pending.offered = Math.max(pending.offered, end);
+          pending.updated = Date.now();
+          if (!pending.quick) session.put('upload', pending);
+        }
+        for (const encrypted of ready) {
+          if (cancelled) throw new Error('Cancelled.');
+          await send(encrypted);
+        }
+        const now = performance.now();
+        if (now - lastPaint >= 100) {
+          lastPaint = now;
+          const seconds = (now - timing.started) / 1000;
+          const rate = seconds >= 1 ? ` · ${((end - startOffset) / 1024 ** 2 / seconds).toFixed(1)} MiB/s` : '';
+          card.setProgress(end / file.size * 100);
+          card.setStatus(`${formatBytes(end)} of ${formatBytes(file.size)} sent${rate}`);
+        }
       }
-      await control({ type: 'file_done', transferId });
+      await sendControl({ type: 'file_done', transferId });
+      if (pending) { pending.sent = true; actions.textContent = 'Waiting for the other device'; }
       card.setProgress(100);
       card.setStatus('✓ Sent to relay', 'done');
-      log(`✅ ${file.name} sent to relay`);
+      log(`${file.name} sent to relay`);
     } catch (err) {
-      if (card) card.setStatus(err.message, 'error');
+      card.setStatus(err.message, 'error');
+      log(`Could not send ${file.name}: ${err.message}`);
       showError(err.message);
-    }
+      if (pending?.quick) {
+        cancelUpload();
+        actions.textContent = 'Quick send interrupted. Select the file again to restart.';
+      } else if (pending) showPending(/expired|unavailable/.test(err.message) ? err.message : 'Select the same file to resume.');
+    } finally { activeUpload = false; }
   }
   let sendQueue = Promise.resolve();
-  function queueFile(file) { sendQueue = sendQueue.then(() => sendFile(file)); }
+  function queueFile(file) {
+    const card = createTransferCard('upload', file.name, file.size);
+    card.setStatus('Queued to send');
+    log(`Selected ${file.name} (${formatBytes(file.size)})`);
+    sendQueue = sendQueue.then(() => sendFile(file, card));
+  }
   setInterval(() => {
-    for (const [id, state] of incomingFiles) {
+    void sweepStages().catch(() => {});
+    if (!activeUpload && pending && Date.now() - pending.updated > RESUME_MS) showPending('Resume window expired.');
+    for (const state of incomingFiles.values()) {
       if (Date.now() - state.updatedAt > 60000) {
-        state.card.setStatus('Transfer timed out; please resend.', 'error');
-        incomingFiles.delete(id);
+        failDownload(state, 'Resume window expired.');
       }
     }
   }, 10000);
@@ -550,8 +1022,8 @@
       showError(err.message);
       return; // error already shown in UI
     }
+    void sweepStages().catch(() => {});
     connectWS();
-    log(`🚀 Room: ${ROOM_ID}`);
   }
 
   window.addEventListener('hashchange', () => {

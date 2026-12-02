@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once, EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdtemp, mkdir, readdir, open, writeFile, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../lib/server.js';
@@ -37,6 +39,50 @@ test('native clients transfer multi-chunk and empty files without overwriting ex
   assert.equal(path.dirname((await saved)[0]), directory);
   const tampered = encryptChunk(Buffer.from([0]), key); tampered[12] ^= 1;
   await assert.rejects(b.receive(tampered, true));
+});
+
+test('native clients stream beyond 64 MiB and preserve file contents', { timeout: 30000 }, async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'termrent-large-'));
+  const server = await createServer({ host: '127.0.0.1' });
+  const options = { url: `ws://127.0.0.1:${server.address.port}/ws/large`, key: generateKey(), directory };
+  const a = new TerminalClient(options), b = new TerminalClient(options);
+  t.after(async () => { await a.close(); await b.close(); await server.close(); await rm(directory, { recursive: true }); });
+  await until(() => a.peers === 2);
+  const source = path.join(directory, 'large.bin');
+  const file = await open(source, 'wx');
+  try {
+    await file.write(Buffer.from('first'));
+    await file.write(Buffer.from('last'), 0, 4, 64 * 1024 * 1024);
+  } finally { await file.close(); }
+  const saved = once(b, 'saved');
+  await a.sendFile(source);
+  const [target] = await saved;
+  async function digest(filename) {
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(filename)) hash.update(chunk);
+    return hash.digest('hex');
+  }
+  assert.equal(await digest(target), await digest(source));
+  assert.deepEqual((await readdir(directory)).sort(), ['large.bin', 'large.bin.1']);
+});
+
+test('partial receives stay private and are removed on failure or shutdown', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'termrent-partial-'));
+  const server = await createServer({ host: '127.0.0.1' });
+  const key = generateKey();
+  const client = new TerminalClient({ url: `ws://127.0.0.1:${server.address.port}/ws/partial`, key, directory });
+  t.after(async () => { await client.close(); await server.close(); await rm(directory, { recursive: true }); });
+  await until(() => client.peers === 1);
+  const transferId = 'a'.repeat(16);
+  const receive = msg => client.receive(encryptChunk(Buffer.concat([Buffer.from([0]), Buffer.from(JSON.stringify(msg))]), key), true);
+  const offer = { type: 'file_offer', transferId, fileName: 'file.bin', fileSize: 12, totalChunks: 1 };
+  await receive(offer);
+  assert.match((await readdir(directory))[0], /^\.termrent-.*\.part$/);
+  await assert.rejects(receive({ type: 'file_done', transferId }), /Incomplete file/);
+  assert.deepEqual(await readdir(directory), []);
+  await receive(offer);
+  await client.close();
+  assert.deepEqual(await readdir(directory), []);
 });
 
 test('shared URL validation keeps keys out of WebSocket URLs', () => {

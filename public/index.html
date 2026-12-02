@@ -370,6 +370,9 @@ body::before {
     <span id="peerCount" class="peer-count" title="Devices in this room, including your device; sessions sharing a network address count together" style="display:none">0 devices</span>
   </div>
 
+  <button id="leaveRoom" type="button">Leave room</button>
+  <div id="resumeActions" aria-live="polite"></div>
+
   <!-- ─── Encryption Badge ─────────────────────────────────────────── -->
   <div class="encrypt-badge">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
@@ -377,11 +380,12 @@ body::before {
   </div>
 
   <!-- ─── Drop Zone ────────────────────────────────────────────────── -->
+  <label><input id="quickSend" type="checkbox"> Quick send · start immediately and resend from the beginning if interrupted</label>
   <div id="dropzone" class="dropzone">
     <span class="dropzone-icon">📁</span>
     <p class="dropzone-title">Drop files here or click to browse</p>
     <p class="dropzone-sub">Files are encrypted before leaving your device</p>
-    <input type="file" id="fileInput" multiple />
+    <input type="file" aria-label="Choose files to send" id="fileInput" multiple />
   </div>
 
   <!-- ─── Transfer Cards ──────────────────────────────────────────── -->
@@ -394,6 +398,6 @@ body::before {
   </div>
 </div>
 
-<script src="/app.js" defer></script>
+<script type="module" src="/app.js"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, truncate, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import qrcode from 'qrcode-terminal';
@@ -27,7 +27,7 @@ test('welcome navigation, contextual help and repeated presence update only chan
   const ui = start(t);
   assert.match(ui.screen(), /Send files securely between your devices/);
   assert.match(ui.screen(), /Waiting - only this computer/);
-  for (const label of ['Send files', 'Receive files', 'Connect a phone', 'Nearby devices', 'Settings']) assert.ok(ui.screen().includes(label));
+  for (const label of ['Send a file', 'Receive files', 'Connect a phone', 'Nearby devices', 'Settings']) assert.ok(ui.screen().includes(label));
   assert.ok(!ui.screen().includes('[f]'));
   const writes = ui.writes.length;
   ui.client.emit('status', 'Connected');
@@ -75,6 +75,16 @@ test('file workflow reviews metadata, guards the destination and requires confir
   assert.match(ui.screen(), /Check the receiving device/);
 });
 
+test('file review accepts large files and displays GiB', async t => {
+  const directory = await files(t);
+  const filename = path.join(directory, 'example.txt');
+  await truncate(filename, 1024 ** 3);
+  const ui = start(t, { cwd: directory });
+  ui.press('s'); ui.type(filename); ui.press('return');
+  await until(() => ui.screen().includes('Review file'));
+  assert.match(ui.screen(), /Size: 1\.0 GiB/);
+});
+
 test('receive folder selection validates folders and waits for active incoming transfers', async t => {
   const directory = await files(t);
   const ui = start(t, { cwd: directory });
@@ -96,7 +106,7 @@ test('receive folder selection validates folders and waits for active incoming t
   // Settings offers the same receive folder controls, without adding configuration files.
   while (!ui.screen().includes('What would you like')) ui.press('escape');
   ui.press('5'); assert.match(ui.screen(), /Folder changes apply to this session only/);
-  ui.press('2'); await until(() => ui.screen().includes('[Save here]'));
+  ui.press('2'); await until(() => ui.screen().includes('Save files here'));
   ui.press('return'); await until(() => ui.screen().includes('Ready to receive'));
 });
 
@@ -196,4 +206,23 @@ test('peer counts refresh without a device status event and plain terminals use 
   assert.ok(!ui.writes.some(value => /\x1b\[[\d;]*m/.test(value)));
   ui.client.ws.readyState = 3; ui.client.emit('status', 'Disconnected');
   assert.match(ui.screen(), /Disconnected/);
+});
+
+test('a keyboard-only receiver chooses Downloads, pairs and sees progress on a narrow screen', async t => {
+  const home = await files(t);
+  const target = path.join(home, 'Downloads');
+  await mkdir(target, { recursive: true });
+  const ui = start(t, { home, shareUrl: 'http://example.test/r/test', noQr: true }, { columns: 36, rows: 12 });
+  ui.press('down'); ui.press('return');
+  for (let i = 0; i < 8 && !ui.screen().match(/> \d\. Downloads/); i++) ui.press('down');
+  assert.match(ui.screen(), /> \d\. Downloads/);
+  ui.press('return');
+  await until(() => ui.client.directory === target);
+  ui.press('l');
+  assert.match(ui.screen(), /Connect a phone/);
+  ui.client.emit('progress', { id: '1', direction: 'receive', name: 'photo.jpg', bytes: 512, total: 1024 });
+  assert.match(ui.screen(), /Receiving files/);
+  assert.match(ui.screen(), /Save to:/);
+  assert.match(ui.screen(), /50%/);
+  assert.doesNotMatch(ui.screen(), /Browse folders/);
 });
