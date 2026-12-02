@@ -53,6 +53,10 @@ The file format supports up to **1 PiB per file** (2³² chunks of 256 KiB). For
 
 Browsers can send and receive files above 64 MiB. Large incoming files use browser-managed Blob storage in batches. If site storage is unavailable, the browser shares a 256 MiB memory budget across incoming files and retained downloads. Available storage, browser quotas, and device resources determine the practical maximum. Upgrade the relay and both endpoints together.
 
+### Quick send from a phone
+
+Select **Quick send** above the file picker to start sending immediately. The default resumable mode reads the whole file first to calculate its SHA-256 fingerprint. Quick send skips that pass and still encrypts and authenticates every chunk. If interrupted, select the file again to start over. The Activity panel shows receiver confirmation and the time spent checking the file, preparing encrypted data, and waiting for the connection.
+
 ### Reloading a phone during a transfer
 
 Keep the interactive terminal running. Reloading the same phone tab automatically rejoins the room. The reconnect window is **60 seconds since the last transfer activity**.
@@ -135,8 +139,7 @@ Incoming files save automatically to the current directory; use
 authenticated files are saved, with private permissions and numbered suffixes
 when a filename already exists. Each session can receive up to four files concurrently. Join only rooms whose participants you trust: received files
 are saved automatically, but never executed. “Sent to relay” is not a delivery
-acknowledgment. Interrupted transfers must be resent; disconnected native clients
-can restart or rejoin using the same link.
+acknowledgment. See the phone reload instructions above for supported resume paths.
 
 The shared link works in browsers on desktops, laptops, tablets, and phones.
 Users can choose the terminal UI, the web UI, or both. QR-code pairing remains
@@ -251,6 +254,12 @@ There is no database, persistence layer, or transpilation step.
    ```
 
 `npm run check` runs ESLint, verifies syntax and offline assets without compiling, executes Node.js unit tests, and runs Playwright end-to-end tests across Chromium, Firefox, and WebKit.
+
+## npm releases
+
+After checks pass on `main`, GitHub Actions publishes the current package and README to npm under the `latest` tag. A higher version in `package.json` starts a new release line. Otherwise the job increments the published patch version in the runner. Use `npx termrent@latest` to run the latest published version.
+
+For initial setup, a package maintainer must authorize GitHub Actions under the npm package’s **Settings → Trusted Publisher**. Enter owner `rajatrsrivastav`, repository `termrent`, and workflow filename `check.yml`. Leave the environment empty and allow direct `npm publish`. After setup, rerun the publish job or manually run **Repository checks** on `main`.
 
 ## 📄 License
 

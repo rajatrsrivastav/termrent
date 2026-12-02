@@ -1,6 +1,6 @@
 {
   "name": "termrent",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Bidirectional, cross-device, zero-config encrypted file exchange CLI",
   "type": "module",
   "bin": {
@@ -47,5 +47,13 @@
     "@playwright/test": "^1.63.0",
     "eslint": "^10.10.0",
     "globals": "^17.12.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rajatrsrivastav/termrent.git"
+  },
+  "homepage": "https://github.com/rajatrsrivastav/termrent#readme",
+  "bugs": {
+    "url": "https://github.com/rajatrsrivastav/termrent/issues"
   }
 }
