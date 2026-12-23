@@ -1,5 +1,7 @@
 # termrent
 
+[![npm downloads](https://img.shields.io/npm/dm/termrent)](https://www.npmjs.com/package/termrent)
+
 Send encrypted files between terminals and browsers on the same network. Start a room on your computer, then join from another terminal or scan its QR code with a phone. The relay runs locally and forwards encrypted chunks.
 
 ## Quick start
@@ -261,6 +263,22 @@ After checks pass on `main`, GitHub Actions publishes the current package and RE
 
 For initial setup, a package maintainer must authorize GitHub Actions under the npm package’s **Settings → Trusted Publisher**. Enter owner `rajatrsrivastav`, repository `termrent`, and workflow filename `check.yml`. Leave the environment empty and allow direct `npm publish`. After setup, rerun the publish job or manually run **Repository checks** on `main`.
 
+## Maintainer & Contributing
+
+[Rajat Srivastav](https://github.com/rajatrsrivastav) (`@rajatrsrivastav`) is the primary maintainer of `termrent` and the sole npm maintainer of the [`termrent`](https://www.npmjs.com/package/termrent) package.
+
+- Report bugs and feature requests in [GitHub Issues](https://github.com/rajatrsrivastav/termrent/issues).
+- Open a [pull request](https://github.com/rajatrsrivastav/termrent/pulls) against `main` with a clear description of the change.
+- Before opening a PR, install dependencies and run the repo checks:
+
+```sh
+npm ci
+npx playwright install chromium firefox webkit
+npm run check
+```
+
+`npm run check` runs ESLint, the offline build/syntax check, Node.js unit tests, and Playwright end-to-end tests.
+
 ## 📄 License
 
-MIT
+[MIT](./LICENSE) — Copyright (c) 2026 Rajat Srivastav
